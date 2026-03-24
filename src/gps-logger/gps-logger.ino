@@ -1,7 +1,10 @@
 #include <Wire.h>
 #include <Adafruit_GPS.h>
+#include <WiFi.h>
 #include <esp_partition.h>
 #include <esp_err.h>
+#include <esp32-hal-bt.h>
+#include <stddef.h>
 
 // Connect to the GPS on the StemmaQT I2C port
 Adafruit_GPS GPS(&Wire1);
@@ -11,13 +14,19 @@ Adafruit_GPS GPS(&Wire1);
 #define GPSECHO false
 
 #define LOG_PARTITION_MAGIC 0x4750534CUL
-#define LOG_PARTITION_VERSION 3
+#define LOG_PARTITION_VERSION 4
+#define LOG_PARTITION_LABEL "gpslog"
+#define LOG_RECORD_MAGIC 0xA55AU
+#define GPS_I2C_SDA_PIN 41
+#define GPS_I2C_SCL_PIN 40
+#define GPS_INIT_RETRY_COUNT 5
+#define GPS_INIT_RETRY_DELAY_MS 250
+#define GPS_INIT_SETTLE_DELAY_MS 100
 #define SERIAL_COMMAND_BUFFER_SIZE 32
 #define SERIAL_STARTUP_WAIT_MS 3000
 #define LOG_METADATA_FLAGS_HAS_LAST_RECORD 0x0001
 #define LOG_ALTITUDE_UNAVAILABLE ((int16_t)-1)
 #define LOG_DUMP_BATCH_RECORDS 16
-#define GGA_FALLBACK_WAIT_MS 500
 
 struct __attribute__((packed)) LogHeader {
   uint32_t magic;
@@ -45,13 +54,14 @@ struct __attribute__((packed)) LogRecord {
   int32_t longitude;
   int16_t speed;
   int16_t altitude;
+  uint16_t magic;
+  uint16_t checksum;
 };
 
 static_assert(sizeof(LogHeader) == 16, "LogHeader layout changed");
 static_assert(sizeof(LogMetadataEntry) == 28, "LogMetadataEntry layout changed");
-static_assert(sizeof(LogRecord) == 16, "LogRecord must stay compact");
+static_assert(sizeof(LogRecord) == 20, "LogRecord layout changed");
 
-uint32_t statusTimer = 0;
 const esp_partition_t *logPartition = nullptr;
 uint32_t nextWriteOffset = 0;
 uint32_t nextMetadataOffset = 0;
@@ -63,7 +73,7 @@ int32_t lastWrittenLatitude = 0;
 int32_t lastWrittenLongitude = 0;
 int16_t lastWrittenAltitude = 0;
 
-uint32_t pendingRecordTimestamp = 0;
+uint32_t pendingTimestamp = 0;
 bool pendingHasRmc = false;
 bool pendingHasGga = false;
 bool pendingFix = false;
@@ -71,16 +81,27 @@ int32_t pendingLatitude = 0;
 int32_t pendingLongitude = 0;
 int16_t pendingSpeed = 0;
 int16_t pendingAltitude = LOG_ALTITUDE_UNAVAILABLE;
-unsigned long pendingRecordStartedAt = 0;
 
 bool loggingEnabled = true;
-bool debugEnabled = true;
+bool debugEnabled = false;
+bool statusOutputEnabled = false;
 bool bootComplete = false;
+bool storageWritable = true;
 char commandBuffer[SERIAL_COMMAND_BUFFER_SIZE];
 size_t commandLength = 0;
 
 bool isLeapYear(uint16_t year) {
   return ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
+}
+
+bool isErasedValue(const void *data, size_t size) {
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
+  for (size_t i = 0; i < size; i++) {
+    if (bytes[i] != 0xFF) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Converts the GPS-provided UTC date/time fields into a compact Unix timestamp.
@@ -110,23 +131,28 @@ uint32_t gpsDateTimeToUnixSeconds() {
 }
 
 bool recordIsEmpty(const LogRecord &record) {
-  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&record);
-  for (size_t i = 0; i < sizeof(LogRecord); i++) {
-    if (bytes[i] != 0xFF) {
-      return false;
-    }
-  }
-  return true;
+  return isErasedValue(&record, sizeof(record));
 }
 
 bool metadataEntryIsEmpty(const LogMetadataEntry &entry) {
-  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&entry);
-  for (size_t i = 0; i < sizeof(LogMetadataEntry); i++) {
-    if (bytes[i] != 0xFF) {
-      return false;
-    }
+  return isErasedValue(&entry, sizeof(entry));
+}
+
+uint16_t computeRecordChecksum(const LogRecord &record) {
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&record);
+  uint16_t checksum = 0;
+
+  for (size_t i = 0; i < offsetof(LogRecord, checksum); i++) {
+    checksum = (uint16_t)((checksum << 5) | (checksum >> 11));
+    checksum ^= bytes[i];
   }
-  return true;
+
+  return checksum;
+}
+
+bool recordHasValidIntegrity(const LogRecord &record) {
+  return record.magic == LOG_RECORD_MAGIC &&
+         record.checksum == computeRecordChecksum(record);
 }
 
 void resetLastWrittenState() {
@@ -138,7 +164,7 @@ void resetLastWrittenState() {
 }
 
 void resetPendingRecord() {
-  pendingRecordTimestamp = 0;
+  pendingTimestamp = 0;
   pendingHasRmc = false;
   pendingHasGga = false;
   pendingFix = false;
@@ -146,11 +172,58 @@ void resetPendingRecord() {
   pendingLongitude = 0;
   pendingSpeed = 0;
   pendingAltitude = LOG_ALTITUDE_UNAVAILABLE;
-  pendingRecordStartedAt = 0;
+}
+
+void setStorageWritable(bool writable) {
+  storageWritable = writable;
+  if (!writable) {
+    loggingEnabled = false;
+    resetPendingRecord();
+  }
 }
 
 bool shouldPrintRuntimeOutput() {
   return !bootComplete || debugEnabled;
+}
+
+// Shuts down Wi-Fi and Bluetooth so the logger isn't paying radio power costs
+// for features it never uses.
+void disableRadios() {
+  bool wifiDisabled = WiFi.mode(WIFI_OFF);
+  bool btDisabled = btStop();
+
+  Serial.printf("[POWER] Wi-Fi %s\n", wifiDisabled ? "disabled" : "disable skipped");
+  Serial.printf("[POWER] Bluetooth %s\n",
+                btDisabled ? "disabled" : "disable skipped");
+}
+
+void restartWithError(const char *message) {
+  Serial.println(message);
+  Serial.println("[BOOT] Restarting...");
+  Serial.flush();
+  delay(1000);
+  ESP.restart();
+}
+
+// Retries GPS startup because the module can stay powered across ESP32 resets,
+// which occasionally leaves the I2C side needing a fresh bring-up.
+bool initializeGpsModule() {
+  for (int attempt = 1; attempt <= GPS_INIT_RETRY_COUNT; attempt++) {
+    Wire1.end();
+    delay(GPS_INIT_SETTLE_DELAY_MS);
+    Wire1.begin(GPS_I2C_SDA_PIN, GPS_I2C_SCL_PIN);
+    delay(GPS_INIT_SETTLE_DELAY_MS);
+
+    if (GPS.begin(0x10)) {
+      return true;
+    }
+
+    Serial.printf("[GPS] Init attempt %d/%d failed\n", attempt,
+                  GPS_INIT_RETRY_COUNT);
+    delay(GPS_INIT_RETRY_DELAY_MS);
+  }
+
+  return false;
 }
 
 // Seeds the in-memory dedupe state from the most recently stored record.
@@ -160,6 +233,21 @@ void cacheLastWrittenRecord(const LogRecord &record) {
   lastWrittenLatitude = record.latitude;
   lastWrittenLongitude = record.longitude;
   lastWrittenAltitude = record.altitude;
+}
+
+LogRecord buildLogRecord(uint32_t timestamp, int32_t latitude, int32_t longitude,
+                         int16_t speed, int16_t altitude) {
+  LogRecord record = {
+      timestamp,
+      latitude,
+      longitude,
+      speed,
+      altitude,
+      LOG_RECORD_MAGIC,
+      0,
+  };
+  record.checksum = computeRecordChecksum(record);
+  return record;
 }
 
 LogHeader buildLogHeader() {
@@ -172,6 +260,10 @@ LogHeader buildLogHeader() {
       logPartition->erase_size,
   };
   return header;
+}
+
+uint32_t getDataStartOffset() {
+  return buildLogHeader().dataStartOffset;
 }
 
 LogMetadataEntry buildMetadataEntry() {
@@ -203,6 +295,25 @@ void loadMetadataEntry(const LogMetadataEntry &entry) {
     lastWrittenLongitude = 0;
     lastWrittenAltitude = 0;
   }
+}
+
+bool headerMatchesCurrentLayout(const LogHeader &header) {
+  return header.magic == LOG_PARTITION_MAGIC &&
+         header.version == LOG_PARTITION_VERSION &&
+         header.headerSize == sizeof(LogHeader) &&
+         header.recordSize == sizeof(LogRecord) &&
+         header.metadataEntrySize == sizeof(LogMetadataEntry) &&
+         header.dataStartOffset == logPartition->erase_size;
+}
+
+void enterReadOnlyStorageMode(const char *reason) {
+  Serial.printf("[FLASH] %s\n", reason);
+  Serial.println("[FLASH] Preserving stored data and switching logging to read-only mode");
+  setStorageWritable(false);
+}
+
+bool isCurrentSentence(const char *sentenceId) {
+  return strcmp(GPS.thisSentence, sentenceId) == 0;
 }
 
 bool writePartitionHeader(const LogHeader &header) {
@@ -275,6 +386,7 @@ bool eraseAndInitializeLogPartition() {
   lastMetadataSequence = 0;
   resetLastWrittenState();
   resetPendingRecord();
+  setStorageWritable(true);
 
   return writeMetadataCheckpoint();
 }
@@ -334,6 +446,12 @@ bool loadResumeState(const LogHeader &header) {
       return true;
     }
 
+    if (!recordHasValidIntegrity(record)) {
+      Serial.printf("[FLASH] Invalid record encountered at %u while resuming\n",
+                    (unsigned)nextWriteOffset);
+      return false;
+    }
+
     cacheLastWrittenRecord(record);
     recordCount++;
     nextWriteOffset += sizeof(LogRecord);
@@ -343,19 +461,97 @@ bool loadResumeState(const LogHeader &header) {
   return false;
 }
 
-// Selects a writable data partition and restores the logger state from the
+// Rebuilds resume metadata by scanning the record area when the metadata blockqt py esp32
+// is unreadable or inconsistent but the record format itself still matches.
+bool rebuildResumeStateFromRecords(const LogHeader &header) {
+  Serial.println("[FLASH] Rebuilding resume metadata from stored records");
+
+  nextWriteOffset = header.dataStartOffset;
+  nextMetadataOffset = sizeof(LogHeader);
+  recordCount = 0;
+  lastMetadataSequence = 0;
+  resetLastWrittenState();
+
+  while (nextWriteOffset + sizeof(LogRecord) <= logPartition->size) {
+    LogRecord record;
+    esp_err_t err = esp_partition_read(logPartition, nextWriteOffset, &record,
+                                       sizeof(record));
+    if (err != ESP_OK) {
+      Serial.printf("[FLASH] Record rebuild scan failed at %u: %s\n",
+                    (unsigned)nextWriteOffset, esp_err_to_name(err));
+      return false;
+    }
+
+    if (recordIsEmpty(record)) {
+      return writeMetadataCheckpoint();
+    }
+
+    if (!recordHasValidIntegrity(record)) {
+      Serial.printf("[FLASH] Invalid record encountered at %u while rebuilding metadata\n",
+                    (unsigned)nextWriteOffset);
+      return false;
+    }
+
+    cacheLastWrittenRecord(record);
+    recordCount++;
+    nextWriteOffset += sizeof(LogRecord);
+  }
+
+  if (nextWriteOffset == logPartition->size) {
+    return writeMetadataCheckpoint();
+  }
+
+  Serial.println("[FLASH] Record area is not aligned to whole records");
+  return false;
+}
+
+bool partitionSubtypeCanHoldLogs(esp_partition_subtype_t subtype) {
+  return subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS ||
+         subtype == ESP_PARTITION_SUBTYPE_DATA_FAT;
+}
+
+bool partitionLooksLikeExistingLog(const esp_partition_t *partition) {
+  if (!partition || !partitionSubtypeCanHoldLogs(partition->subtype)) {
+    return false;
+  }
+
+  LogHeader header;
+  esp_err_t err = esp_partition_read(partition, 0, &header, sizeof(header));
+  return err == ESP_OK && header.magic == LOG_PARTITION_MAGIC;
+}
+
+const esp_partition_t *findLegacyLogPartition() {
+  esp_partition_iterator_t it =
+      esp_partition_find(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+
+  while (it) {
+    const esp_partition_t *partition = esp_partition_get(it);
+    if (partitionLooksLikeExistingLog(partition)) {
+      esp_partition_iterator_release(it);
+      return partition;
+    }
+    it = esp_partition_next(it);
+  }
+
+  return nullptr;
+}
+
+// Selects the dedicated log partition and restores the logger state from the
 // custom header/checkpoint area.
 bool initLogStorage() {
   logPartition = esp_partition_find_first(
-      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, LOG_PARTITION_LABEL);
 
   if (!logPartition) {
-    logPartition = esp_partition_find_first(
-        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, nullptr);
+    logPartition = findLegacyLogPartition();
+    if (logPartition) {
+      Serial.printf("[FLASH] Using legacy unlabeled partition '%s'\n",
+                    logPartition->label);
+    }
   }
 
   if (!logPartition) {
-    Serial.println("[FLASH] No writable data partition found");
+    Serial.printf("[FLASH] No '%s' log partition found\n", LOG_PARTITION_LABEL);
     return false;
   }
 
@@ -371,24 +567,30 @@ bool initLogStorage() {
   esp_err_t err = esp_partition_read(logPartition, 0, &header, sizeof(header));
   if (err != ESP_OK) {
     Serial.printf("[FLASH] Header read failed: %s\n", esp_err_to_name(err));
-    return false;
-  }
-
-  if (header.magic != LOG_PARTITION_MAGIC ||
-      header.version != LOG_PARTITION_VERSION ||
-      header.headerSize != sizeof(LogHeader) ||
-      header.recordSize != sizeof(LogRecord) ||
-      header.metadataEntrySize != sizeof(LogMetadataEntry) ||
-      header.dataStartOffset != logPartition->erase_size) {
+    Serial.println("[FLASH] Falling back to a fresh log state");
     return eraseAndInitializeLogPartition();
   }
 
-  return loadResumeState(header);
+  if (!headerMatchesCurrentLayout(header)) {
+    return eraseAndInitializeLogPartition();
+  }
+
+  if (!loadResumeState(header)) {
+    Serial.println("[FLASH] Resume state invalid; attempting metadata rebuild");
+    if (rebuildResumeStateFromRecords(header)) {
+      return true;
+    }
+
+    enterReadOnlyStorageMode("Metadata rebuild failed");
+    return true;
+  }
+
+  return true;
 }
 
 // Appends one binary GPS record and immediately checkpoints the resume state.
 bool appendLogRecord(const LogRecord &record) {
-  if (!logPartition || record.timestamp == 0) {
+  if (!logPartition || !storageWritable || record.timestamp == 0) {
     return false;
   }
 
@@ -403,15 +605,19 @@ bool appendLogRecord(const LogRecord &record) {
     return false;
   }
 
-  if (hasLastWrittenRecord && record.speed == 0 &&
+  if (!debugEnabled && hasLastWrittenRecord && record.speed == 0 &&
       record.latitude == lastWrittenLatitude &&
       record.longitude == lastWrittenLongitude &&
       record.altitude == lastWrittenAltitude) {
     return false;
   }
 
+  LogRecord storedRecord = record;
+  storedRecord.magic = LOG_RECORD_MAGIC;
+  storedRecord.checksum = computeRecordChecksum(storedRecord);
+
   esp_err_t err =
-      esp_partition_write(logPartition, nextWriteOffset, &record, sizeof(record));
+      esp_partition_write(logPartition, nextWriteOffset, &storedRecord, sizeof(storedRecord));
   if (err != ESP_OK) {
     if (shouldPrintRuntimeOutput()) {
       Serial.printf("[FLASH] Write failed at %u: %s\n", (unsigned)nextWriteOffset,
@@ -420,19 +626,21 @@ bool appendLogRecord(const LogRecord &record) {
     return false;
   }
 
-  cacheLastWrittenRecord(record);
+  cacheLastWrittenRecord(storedRecord);
   recordCount++;
-  nextWriteOffset += sizeof(LogRecord);
+  nextWriteOffset += sizeof(storedRecord);
 
   if (!writeMetadataCheckpoint()) {
+    enterReadOnlyStorageMode("Metadata checkpoint write failed");
     return false;
   }
 
   if (shouldPrintRuntimeOutput()) {
     Serial.printf("[FLASH] Wrote record ts=%lu lat=%ld lon=%ld speed=%d alt=%d at offset %u\n",
-                  (unsigned long)record.timestamp, (long)record.latitude,
-                  (long)record.longitude, (int)record.speed, (int)record.altitude,
-                  (unsigned)(nextWriteOffset - sizeof(record)));
+                  (unsigned long)storedRecord.timestamp, (long)storedRecord.latitude,
+                  (long)storedRecord.longitude, (int)storedRecord.speed,
+                  (int)storedRecord.altitude,
+                  (unsigned)(nextWriteOffset - sizeof(storedRecord)));
   }
   return true;
 }
@@ -444,22 +652,15 @@ void finalizePendingRecord() {
   }
 
   if (loggingEnabled && pendingFix) {
-    LogRecord record = {
-        pendingRecordTimestamp,
+    appendLogRecord(buildLogRecord(
+        pendingTimestamp,
         pendingLatitude,
         pendingLongitude,
         pendingSpeed,
-        pendingHasGga ? pendingAltitude : LOG_ALTITUDE_UNAVAILABLE,
-    };
-    appendLogRecord(record);
+        pendingHasGga ? pendingAltitude : LOG_ALTITUDE_UNAVAILABLE));
   }
 
   resetPendingRecord();
-}
-
-// Returns the number of stored records, excluding the fixed-size metadata area.
-size_t getLoggedRecordCount() {
-  return recordCount;
 }
 
 // Reports how much of the raw logging partition has been consumed.
@@ -469,7 +670,7 @@ void printUsageStats() {
     return;
   }
 
-  uint32_t dataCapacityBytes = logPartition->size - buildLogHeader().dataStartOffset;
+  uint32_t dataCapacityBytes = logPartition->size - getDataStartOffset();
   uint32_t usedDataBytes = recordCount * sizeof(LogRecord);
   uint32_t totalRecordCapacity = dataCapacityBytes / sizeof(LogRecord);
   uint32_t usedPercent = dataCapacityBytes == 0
@@ -479,6 +680,7 @@ void printUsageStats() {
   Serial.println("[FLASH] Usage");
   Serial.printf("  Partition: %s\n", logPartition->label);
   Serial.printf("  Record size: %u bytes\n", (unsigned)sizeof(LogRecord));
+  Serial.printf("  Mode: %s\n", storageWritable ? "read-write" : "read-only");
   Serial.printf("  Records used: %u / %u\n", (unsigned)recordCount,
                 (unsigned)totalRecordCapacity);
   Serial.printf("  Data bytes used: %u / %u (%lu%%)\n", (unsigned)usedDataBytes,
@@ -502,8 +704,7 @@ void printAllLogs() {
     uint32_t remaining = recordCount - baseIndex;
     uint32_t batchCount =
         remaining < LOG_DUMP_BATCH_RECORDS ? remaining : LOG_DUMP_BATCH_RECORDS;
-    uint32_t offset = buildLogHeader().dataStartOffset +
-                      (baseIndex * sizeof(LogRecord));
+    uint32_t offset = getDataStartOffset() + (baseIndex * sizeof(LogRecord));
     uint32_t bytesToRead = batchCount * sizeof(LogRecord);
 
     esp_err_t err = esp_partition_read(logPartition, offset, batch, bytesToRead);
@@ -515,6 +716,12 @@ void printAllLogs() {
 
     for (uint32_t i = 0; i < batchCount; i++) {
       const LogRecord &record = batch[i];
+      if (!recordHasValidIntegrity(record)) {
+        Serial.printf("[FLASH] Invalid record encountered during dump at index %lu\n",
+                      (unsigned long)(baseIndex + i));
+        return;
+      }
+
       double latitude = (double)record.latitude / 10000000.0;
       double longitude = (double)record.longitude / 10000000.0;
       double speed = (double)record.speed / 100.0;
@@ -550,6 +757,7 @@ void wipeLogs() {
     return;
   }
 
+  loggingEnabled = true;
   Serial.println("[FLASH] Log storage wiped");
 }
 
@@ -561,14 +769,20 @@ void printCommandHelp() {
   Serial.println("  dump      - print all stored log records");
   Serial.println("  usage     - print log storage usage");
   Serial.println("  wipe      - erase all stored log records");
-  Serial.println("  debug-on  - enable periodic debug output");
-  Serial.println("  debug-off - disable periodic debug output");
+  Serial.println("  debug-on  - enable debug mode");
+  Serial.println("  debug-off - disable debug mode");
+  Serial.println("  status-on - print GPS status on each parsed update");
+  Serial.println("  status-off - stop printing GPS status updates");
   Serial.println("  help      - print this command list");
 }
 
 // Executes a single newline-delimited serial command.
 void handleCommand(const char *command) {
   if (strcmp(command, "start") == 0) {
+    if (!storageWritable) {
+      Serial.println("[CMD] Logging unavailable: storage is in read-only recovery mode");
+      return;
+    }
     loggingEnabled = true;
     Serial.println("[CMD] Logging started");
     return;
@@ -604,6 +818,18 @@ void handleCommand(const char *command) {
   if (strcmp(command, "debug-off") == 0) {
     debugEnabled = false;
     Serial.println("[CMD] Debug output disabled");
+    return;
+  }
+
+  if (strcmp(command, "status-on") == 0) {
+    statusOutputEnabled = true;
+    Serial.println("[CMD] GPS status output enabled");
+    return;
+  }
+
+  if (strcmp(command, "status-off") == 0) {
+    statusOutputEnabled = false;
+    Serial.println("[CMD] GPS status output disabled");
     return;
   }
 
@@ -656,30 +882,27 @@ void setup()
   Serial.println("=== GPS Flash Logger ===");
   Serial.println("[BOOT] Serial ready");
 
-  Wire1.begin();
-  Serial.println("[BOOT] Wire1 initialized");
+  disableRadios();
 
-  if (!GPS.begin(0x10)) {  // The I2C address to use is 0x10
-    Serial.println("[GPS] Failed to initialize");
-    while (true) delay(1000);
+  if (!initializeGpsModule()) {
+    restartWithError("[GPS] Failed to initialize GPS module");
   }
+  Serial.println("[BOOT] Wire1 initialized");
   Serial.println("[GPS] Initialized");
 
   if (!initLogStorage()) {
-    Serial.println("[FLASH] Failed to initialize storage");
-    while (true) delay(1000);
+    restartWithError("[FLASH] Failed to initialize storage");
   }
   Serial.println("[FLASH] Storage ready");
 
   GPS.sendCommand(PMTK_SET_NMEA_OUTPUT_RMCGGA);
-  GPS.sendCommand(PMTK_SET_NMEA_UPDATE_1HZ); // 1 Hz update rate
+  GPS.sendCommand(PMTK_SET_NMEA_UPDATE_200_MILLIHERTZ); // 0.2 Hz update rate
   GPS.sendCommand(PGCMD_ANTENNA);
 
   delay(1000);
 
   GPS.println(PMTK_Q_RELEASE);
   printCommandHelp();
-  statusTimer = millis();
   bootComplete = true;
 }
 
@@ -705,6 +928,21 @@ void printGpsStatus() {
   }
 }
 
+void startPendingRecordFromRmc(uint32_t timestamp) {
+  pendingTimestamp = timestamp;
+  pendingHasRmc = true;
+  pendingFix = GPS.fix;
+  pendingLatitude = GPS.latitude_fixed;
+  pendingLongitude = GPS.longitude_fixed;
+  pendingSpeed = (int16_t)(GPS.speed * 100.0f);
+}
+
+void attachPendingAltitudeFromGga(uint32_t timestamp) {
+  pendingTimestamp = timestamp;
+  pendingHasGga = true;
+  pendingAltitude = (int16_t)(GPS.altitude * 10.0f);
+}
+
 // Tracks sentence arrivals so one record is produced from RMC data, with GGA
 // altitude attached when available and a 0xFFFF altitude sentinel otherwise.
 void updateLoggingStateFromSentence() {
@@ -713,35 +951,35 @@ void updateLoggingStateFromSentence() {
     return;
   }
 
-  if (strcmp(GPS.thisSentence, "RMC") == 0) {
-    if (pendingHasRmc && timestamp != pendingRecordTimestamp) {
-      finalizePendingRecord();
+  if (pendingHasRmc && timestamp != pendingTimestamp) {
+    finalizePendingRecord();
+  }
+
+  if (!pendingHasRmc && !pendingHasGga) {
+    pendingTimestamp = timestamp;
+  } else if (timestamp != pendingTimestamp) {
+    resetPendingRecord();
+    pendingTimestamp = timestamp;
+  }
+
+  if (isCurrentSentence("RMC")) {
+    startPendingRecordFromRmc(timestamp);
+    if (statusOutputEnabled) {
+      printGpsStatus();
     }
 
-    pendingRecordTimestamp = timestamp;
-    pendingHasRmc = true;
-    pendingHasGga = false;
-    pendingFix = GPS.fix;
-    pendingLatitude = GPS.latitude_fixed;
-    pendingLongitude = GPS.longitude_fixed;
-    pendingSpeed = (int16_t)(GPS.speed * 100.0f);
-    pendingAltitude = LOG_ALTITUDE_UNAVAILABLE;
-    pendingRecordStartedAt = millis();
+    if (pendingHasGga) {
+      finalizePendingRecord();
+    }
     return;
   }
 
-  if (strcmp(GPS.thisSentence, "GGA") == 0) {
-    if (pendingHasRmc && timestamp != pendingRecordTimestamp) {
+  if (isCurrentSentence("GGA")) {
+    attachPendingAltitudeFromGga(timestamp);
+
+    if (pendingHasRmc) {
       finalizePendingRecord();
     }
-
-    if (!pendingHasRmc || timestamp != pendingRecordTimestamp) {
-      return;
-    }
-
-    pendingHasGga = true;
-    pendingAltitude = (int16_t)(GPS.altitude * 10.0f);
-    finalizePendingRecord();
   }
 }
 
@@ -760,15 +998,5 @@ void loop() // run over and over again
       return; // we can fail to parse a sentence in which case we should just wait for another
 
     updateLoggingStateFromSentence();
-  }
-
-  if (pendingHasRmc && !pendingHasGga &&
-      millis() - pendingRecordStartedAt > GGA_FALLBACK_WAIT_MS) {
-    finalizePendingRecord();
-  }
-
-  if (debugEnabled && millis() - statusTimer > 2000) {
-    statusTimer = millis();
-    printGpsStatus();
-  }
+  } 
 }
