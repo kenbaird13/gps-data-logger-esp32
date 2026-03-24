@@ -75,6 +75,7 @@ unsigned long pendingRecordStartedAt = 0;
 
 bool loggingEnabled = true;
 bool debugEnabled = true;
+bool bootComplete = false;
 char commandBuffer[SERIAL_COMMAND_BUFFER_SIZE];
 size_t commandLength = 0;
 
@@ -148,6 +149,10 @@ void resetPendingRecord() {
   pendingRecordStartedAt = 0;
 }
 
+bool shouldPrintRuntimeOutput() {
+  return !bootComplete || debugEnabled;
+}
+
 // Seeds the in-memory dedupe state from the most recently stored record.
 void cacheLastWrittenRecord(const LogRecord &record) {
   hasLastWrittenRecord = true;
@@ -203,7 +208,9 @@ void loadMetadataEntry(const LogMetadataEntry &entry) {
 bool writePartitionHeader(const LogHeader &header) {
   esp_err_t err = esp_partition_write(logPartition, 0, &header, sizeof(header));
   if (err != ESP_OK) {
-    Serial.printf("[FLASH] Header write failed: %s\n", esp_err_to_name(err));
+    if (shouldPrintRuntimeOutput()) {
+      Serial.printf("[FLASH] Header write failed: %s\n", esp_err_to_name(err));
+    }
     return false;
   }
   return true;
@@ -218,7 +225,9 @@ bool writeMetadataCheckpoint() {
   if (nextMetadataOffset + sizeof(LogMetadataEntry) > header.dataStartOffset) {
     esp_err_t err = esp_partition_erase_range(logPartition, 0, header.dataStartOffset);
     if (err != ESP_OK) {
-      Serial.printf("[FLASH] Metadata erase failed: %s\n", esp_err_to_name(err));
+      if (shouldPrintRuntimeOutput()) {
+        Serial.printf("[FLASH] Metadata erase failed: %s\n", esp_err_to_name(err));
+      }
       return false;
     }
 
@@ -232,7 +241,9 @@ bool writeMetadataCheckpoint() {
   esp_err_t err =
       esp_partition_write(logPartition, nextMetadataOffset, &entry, sizeof(entry));
   if (err != ESP_OK) {
-    Serial.printf("[FLASH] Metadata write failed: %s\n", esp_err_to_name(err));
+    if (shouldPrintRuntimeOutput()) {
+      Serial.printf("[FLASH] Metadata write failed: %s\n", esp_err_to_name(err));
+    }
     return false;
   }
 
@@ -386,7 +397,7 @@ bool appendLogRecord(const LogRecord &record) {
   }
 
   if (nextWriteOffset + sizeof(LogRecord) > logPartition->size) {
-    if (debugEnabled) {
+    if (shouldPrintRuntimeOutput()) {
       Serial.println("[FLASH] Skipping write: partition full");
     }
     return false;
@@ -402,7 +413,7 @@ bool appendLogRecord(const LogRecord &record) {
   esp_err_t err =
       esp_partition_write(logPartition, nextWriteOffset, &record, sizeof(record));
   if (err != ESP_OK) {
-    if (debugEnabled) {
+    if (shouldPrintRuntimeOutput()) {
       Serial.printf("[FLASH] Write failed at %u: %s\n", (unsigned)nextWriteOffset,
                     esp_err_to_name(err));
     }
@@ -417,7 +428,7 @@ bool appendLogRecord(const LogRecord &record) {
     return false;
   }
 
-  if (debugEnabled) {
+  if (shouldPrintRuntimeOutput()) {
     Serial.printf("[FLASH] Wrote record ts=%lu lat=%ld lon=%ld speed=%d alt=%d at offset %u\n",
                   (unsigned long)record.timestamp, (long)record.latitude,
                   (long)record.longitude, (int)record.speed, (int)record.altitude,
@@ -669,6 +680,7 @@ void setup()
   GPS.println(PMTK_Q_RELEASE);
   printCommandHelp();
   statusTimer = millis();
+  bootComplete = true;
 }
 
 // Prints a periodic human-readable GPS status summary when debug output is on.
