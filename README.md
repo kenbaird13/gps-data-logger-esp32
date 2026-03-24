@@ -1,0 +1,2 @@
+Have you ever wanted to make a gps datalogger but been too broke and/or lazy to set up an SD card? Well have I got the program for you!
+This is a custom firmware for the esp32-s3 which will log from a GPS module to the esp32-s3's generous 8MB of flash. 
